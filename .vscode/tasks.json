@@ -1,0 +1,29 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build Debug",
+            "type": "shell",
+            "command": "cube-cmake --build build/Debug --config Debug",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "Flash",
+            "type": "shell",
+            "command": "C:/Users/Admin/AppData/Local/stm32cube/bundles/programmer/2.22.0+st.1/bin/STM32_Programmer_CLI.exe -c port=SWD -w build/Debug/stm32g0.hex -v -rst",
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "Build & Flash",
+            "dependsOrder": "sequence",
+            "dependsOn": ["Build Debug", "Flash"],
+            "group": "build",
+            "problemMatcher": []
+        }
+    ]
+}
