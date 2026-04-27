@@ -56,7 +56,7 @@
 #define STALL_TIMEOUT_MS  3000
 
 #define TARGET_ANGLE_FWD  145.0f
-#define TARGET_ANGLE_REV  145.4f
+#define TARGET_ANGLE_REV  145.3f
 #define ANGLE_SPEED       100
 #define DECEL_PULSES      300
 
