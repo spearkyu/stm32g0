@@ -26,13 +26,13 @@ static void triggerAngleMove(bool forward) {
         startAngleMove(true);
     } else {
   #if USE_SERVO
-        servoMoveRelative(-SERVO_GR_DELTA);
+        servoMoveRelative(SERVO_GR_DELTA);
   #endif
         startAngleMove(false);
     }
 #else
   #if USE_SERVO
-    servoMoveRelative(forward ? SERVO_GF_DELTA : -SERVO_GR_DELTA);
+    servoMoveRelative(forward ? -SERVO_GF_DELTA : SERVO_GR_DELTA);
   #endif
 #endif
 }

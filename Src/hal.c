@@ -74,6 +74,16 @@
 #define EXTI_EXTICR1 (*(volatile uint32_t*)0x40021860)  // 라인 0-3
 #define EXTI_IMR1    (*(volatile uint32_t*)0x40021880)
 
+// ---- ADC1 (0x40012400) ----
+// G0 ADC1: ISR[0]=ADRDY, ISR[2]=EOC, ISR[13]=CCRDY
+//          CR[0]=ADEN, CR[2]=ADSTART, CR[28]=ADVREGEN, CR[31]=ADCAL
+#define ADC_ISR_R     (*(volatile uint32_t*)0x40012400)
+#define ADC_CR_R      (*(volatile uint32_t*)0x40012408)
+#define ADC_CFGR1_R   (*(volatile uint32_t*)0x4001240C)
+#define ADC_SMPR_R    (*(volatile uint32_t*)0x40012414)
+#define ADC_CHSELR_R  (*(volatile uint32_t*)0x40012428)
+#define ADC_DR_R      (*(volatile uint32_t*)0x40012440)
+
 // ---- NVIC (Cortex-M0+, 단일 32비트 ISER) ----
 #define NVIC_ISER (*(volatile uint32_t*)0xE000E100)
 
@@ -148,6 +158,11 @@ uint32_t micros(void) {
 void delay_ms(uint32_t ms) {
     uint32_t start = ms_tick;
     while ((ms_tick - start) < ms);
+}
+
+void delay_us_busy(uint32_t us) {
+    uint32_t start = micros();
+    while ((micros() - start) < us);
 }
 
 static void systick_init(void) {
@@ -355,6 +370,52 @@ void rpm_irq_init(void (*handler)(void)) {
     EXTI_IMR1  |= (1U << 0);   // 언마스크
 
     NVIC_ISER |= (1UL << 5);   // EXTI0_1_IRQn = 5
+}
+
+// ============================================================
+// ADC — 12-bit, VDDA 기준, 소프트웨어 트리거, 단일 채널 변환
+// ACS712 전류센서: PA1 (채널 1) 사용
+// ============================================================
+void adc_init(void) {
+    // 1) PA1을 아날로그 모드로 설정 (MODER=11, PUPDR=00)
+    RCC_IOPENR |= (1UL << 0);          // GPIOAEN (이미 켜져있을 수 있음)
+    gpio_moder(0, 1, 0x3);             // PA1 analog
+    gpio_pupdr(0, 1, 0x0);             // PA1 no pull
+
+    // 2) ADC 클럭 활성화 (APBENR2 bit 20)
+    RCC_APBENR2 |= (1UL << 20);
+
+    // 3) 내부 전압 레귤레이터 인에이블 (ADVREGEN, 약 20us 안정화)
+    ADC_CR_R |= (1UL << 28);
+    for (volatile int i = 0; i < 2000; i++) { /* delay */ }
+
+    // 4) 캘리브레이션 (ADCAL, 셀프 클리어)
+    ADC_CR_R |= (1UL << 31);
+    while (ADC_CR_R & (1UL << 31)) { /* wait */ }
+
+    // 5) ADC 활성화 (ADRDY 클리어 후 ADEN, ADRDY 대기)
+    ADC_ISR_R = (1UL << 0);            // clear ADRDY (W1C)
+    ADC_CR_R |= (1UL << 0);            // ADEN
+    while (!(ADC_ISR_R & (1UL << 0))) { /* wait ADRDY */ }
+
+    // 6) 샘플링 시간: SMP1=110 (79.5 ADC clk) — 분압 저항 임피던스 고려
+    ADC_SMPR_R = (ADC_SMPR_R & ~0x7UL) | 0x6UL;
+}
+
+uint16_t adc_read(uint8_t channel) {
+    // 채널 선택 (단일 채널: CHSELR에 비트 하나만 세트)
+    ADC_CHSELR_R = (1UL << channel);
+    // CCRDY 대기 (채널 변경 적용 완료)
+    while (!(ADC_ISR_R & (1UL << 13))) { /* wait */ }
+    ADC_ISR_R = (1UL << 13);           // clear CCRDY
+
+    // 변환 시작
+    ADC_CR_R |= (1UL << 2);            // ADSTART
+
+    // EOC 대기 (DR 읽으면 자동 클리어)
+    while (!(ADC_ISR_R & (1UL << 2))) { /* wait */ }
+
+    return (uint16_t)(ADC_DR_R & 0xFFFFU);
 }
 
 // ============================================================

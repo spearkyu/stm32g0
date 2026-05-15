@@ -20,6 +20,7 @@ void     hal_init(void);
 uint32_t millis(void);
 uint32_t micros(void);
 void     delay_ms(uint32_t ms);
+void     delay_us_busy(uint32_t us);  // 짧은 지연 (~수백 us 이내)
 
 // ---- GPIO ----
 // port: PA=0, PB=1, PC=2, PD=3, PF=5  /  pin: 0-15
@@ -47,6 +48,11 @@ void servo_pwm_set_angle(int angle);   // 0..180 → us 변환
 
 // ---- RPM 인터럽트: PA0 (아두이노 A0), EXTI0 rising ----
 void rpm_irq_init(void (*handler)(void));
+
+// ---- ADC: 12-bit, VREF=VDDA(3.3V), 단일 채널 변환 ----
+// channel: 0=PA0, 1=PA1, 2=PA2, ..., 7=PA7, 8=PB0, 9=PB1, 10=PB2, ...
+void     adc_init(void);
+uint16_t adc_read(uint8_t channel);   // 0..4095
 
 // ---- 인터럽트 제어 ----
 #define noInterrupts() __asm volatile ("cpsid i" ::: "memory")

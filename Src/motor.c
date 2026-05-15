@@ -6,6 +6,7 @@
 #if USE_BLDC
 
 #include <stdio.h>
+#include <math.h>
 #include "hal.h"
 #if USE_SERVO
 #include "servo_ctrl.h"
@@ -122,7 +123,12 @@ static void updateRamp(void) {
 #if USE_STALL
 static void checkStall(void) {
     if (!motorRunning) { stallTimerActive = false; return; }
-    if (currentRpm == 0.0f) {
+
+    // 가속 램프업 중(currentDuty < targetDuty)엔 판정 보류
+    // → 기동 초기 RPM=0 구간에서 오감지 방지
+    if (currentDuty < targetDuty) { stallTimerActive = false; return; }
+
+    if (currentRpm < STALL_RPM_THRESHOLD) {
         if (!stallTimerActive) {
             stallStartTime   = millis();
             stallTimerActive = true;
@@ -130,11 +136,11 @@ static void checkStall(void) {
             stopMotor();
             stallDetected    = true;
             stallTimerActive = false;
-            printf("[경고] 과전류/스톨 감지! 모터 정지됨.\r\n");
+            printf("[경고] 스톨 감지 (RPM: %.1f) 모터 정지됨.\r\n", currentRpm);
             printf("       'c' 입력 후 재기동하세요.\r\n");
         }
     } else {
-        stallTimerActive = false;
+        stallTimerActive = false;  // RPM 회복 시 타이머 리셋
     }
 }
 bool isStallDetected(void) { return stallDetected; }
@@ -186,7 +192,9 @@ static void checkAngleMode(void) {
         bool    savedPhase  = repeatPhase;
         uint8_t savedCnt    = repeatCount;
 #endif
+#if USE_SERVO
         bool savedServo = pendingServoAfterGf;
+#endif
 
         stopMotor();
 
@@ -214,7 +222,7 @@ static void checkAngleMode(void) {
         inRepeat = savedRepeat;
 #endif
         if (!inRepeat && savedServo) {
-            servoMoveRelative(SERVO_GF_DELTA);
+            servoMoveRelative(-SERVO_GF_DELTA);
         }
 #endif
 
@@ -313,6 +321,80 @@ void resumeMotor(void) {
     printf("[재개]\r\n");
 }
 
+// ---- 전류 센서 (ACS712, PA1=ADC_IN1) ----
+#if USE_CURRENT_SENSOR
+// 런타임 영점 — 부팅 시 calibrateCurrentZero()에서 실측값으로 덮어씀
+// config의 ACS712_ZERO_VOLTAGE는 fallback / 초기값
+static float currentZeroVoltage = ACS712_ZERO_VOLTAGE;
+
+static float readCurrent(void) {
+    // 노이즈 줄이기 위해 10회 평균
+    uint32_t sum = 0;
+    for (int i = 0; i < 10; i++) {
+        sum += adc_read(ADC_CURRENT_CHANNEL);
+        delay_us_busy(100);
+    }
+    float raw     = (float)sum / 10.0f;
+    float voltage = raw * (ADC_VREF_V / ADC_FULLSCALE);
+    float current = (voltage - currentZeroVoltage) / ACS712_SENSITIVITY;
+    return current;   // 부호 유지 (방향 구분)
+}
+
+// 부팅 시 자동 영점 보정: 모터 정지 상태에서 500회 평균을 영점으로 사용
+// 매 부팅마다 호출됨. 모듈 개체차 / 온도 드리프트 자동 보정.
+static void calibrateCurrentZero(void) {
+    delay_ms(50);   // ADC/전원 안정화 대기
+
+    uint32_t sum = 0;
+    const int N = 500;
+    for (int i = 0; i < N; i++) {
+        sum += adc_read(ADC_CURRENT_CHANNEL);
+        delay_us_busy(1000);   // 1ms 간격 → 총 ~500ms
+    }
+    float avg_raw = (float)sum / (float)N;
+    currentZeroVoltage = avg_raw * (ADC_VREF_V / ADC_FULLSCALE);
+
+    printf("[전류] 영점 자동 보정: raw 평균 %.1f -> ZERO %.3f V\r\n",
+           avg_raw, currentZeroVoltage);
+}
+
+static void checkCurrentOverload(void) {
+    if (!motorRunning) return;
+
+    static uint32_t overloadStart  = 0;
+    static bool     overloadActive = false;
+
+    // 과부하 판정은 절댓값으로 (양/음 모두 큰 전류면 정지)
+    float current = fabsf(readCurrent());
+
+    if (current > CURRENT_THRESHOLD) {
+        if (!overloadActive) {
+            overloadStart  = millis();
+            overloadActive = true;
+        } else if (millis() - overloadStart >= CURRENT_OVERLOAD_MS) {
+            stopMotor();
+            overloadActive = false;
+            printf("[과부하] 전류 초과 (%.3f A > %.1f A) -> 모터 정지\r\n",
+                   current, (float)CURRENT_THRESHOLD);
+        }
+    } else {
+        overloadActive = false;   // 임계값 이하 복귀 시 타이머 리셋
+    }
+}
+
+// 주기적 전류 모니터 — motorUpdate에서 호출됨
+static void printCurrent(void) {
+    static uint32_t lastPrint = 0;
+    if (millis() - lastPrint < CURRENT_PRINT_MS) return;
+    lastPrint = millis();
+
+    float current = readCurrent();
+    uint16_t raw = adc_read(ADC_CURRENT_CHANNEL);
+    printf("[전류] %.3f A  (raw: %u)\r\n", current, raw);
+}
+
+#endif
+
 // ---- 상태 출력 ----
 static void printStatus(void) {
     static uint32_t lastPrint = 0;
@@ -326,17 +408,43 @@ static void printStatus(void) {
         interrupts();
 #if USE_REPEAT
         if (repeatModeActive)
-            printf("[반복 %u/%u %s] %lu / %lu pulses\r\n",
+            printf("[반복 %u/%u %s] %lu / %lu pulses  RPM: %.1f"
+#if USE_CURRENT_SENSOR
+                   "  전류: %.3f A"
+#endif
+                   "\r\n",
                    repeatCount + 1, REPEAT_TOTAL,
                    repeatPhase ? "역방향" : "정방향",
-                   (unsigned long)cnt, (unsigned long)anglePulseTarget);
+                   (unsigned long)cnt, (unsigned long)anglePulseTarget,
+                   currentRpm
+#if USE_CURRENT_SENSOR
+                   , readCurrent()
+#endif
+                   );
         else
 #endif
-            printf("각도이동 %lu / %lu pulses\r\n",
-                   (unsigned long)cnt, (unsigned long)anglePulseTarget);
+            printf("각도이동 %lu / %lu pulses  RPM: %.1f"
+#if USE_CURRENT_SENSOR
+                   "  전류: %.3f A"
+#endif
+                   "\r\n",
+                   (unsigned long)cnt, (unsigned long)anglePulseTarget,
+                   currentRpm
+#if USE_CURRENT_SENSOR
+                   , readCurrent()
+#endif
+                   );
     } else {
-        printf("RPM: %.1f  Duty: %u%% -> %u%%\r\n",
-               currentRpm, currentDuty, targetDuty);
+        printf("RPM: %.1f  Duty: %u%% -> %u%%"
+#if USE_CURRENT_SENSOR
+               "  전류: %.3f A"
+#endif
+               "\r\n",
+               currentRpm, currentDuty, targetDuty
+#if USE_CURRENT_SENSOR
+               , readCurrent()
+#endif
+               );
     }
 }
 
@@ -353,6 +461,10 @@ void motorInit(void) {
     setDirection(false);
     bldc_pwm_init();
     rpm_irq_init(onRpmPulse);
+#if USE_CURRENT_SENSOR
+    adc_init();
+    calibrateCurrentZero();   // 부팅 시 자동 영점 보정 (모터 정지 상태 가정)
+#endif
     lastRpmTime  = millis();
     lastRampTime = millis();
 }
@@ -368,6 +480,10 @@ void motorUpdate(void) {
     checkTimedMode();
 #endif
     printStatus();
+#if USE_CURRENT_SENSOR
+    checkCurrentOverload();
+    printCurrent();
+#endif
 }
 
 #endif // USE_BLDC
